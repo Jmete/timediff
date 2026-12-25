@@ -651,7 +651,7 @@ thead th .mini-btn.danger:hover { background: var(--pink); color: #fff; }
   box-shadow: 0 30px 80px rgba(0, 0, 0, .5);
 }
 .dlg::backdrop { background: rgba(4, 5, 7, .6); backdrop-filter: blur(3px); }
-.dlg-inner { display: flex; flex-direction: column; max-height: inherit; }
+.dlg-inner { display: flex; flex-direction: column; max-height: calc(min(680px, 100dvh - 32px) - 4px); } /* .dlg minus its borders */
 .dlg-head {
   display: flex; align-items: flex-start; justify-content: space-between;
   padding: 16px 12px 10px 20px;
@@ -781,7 +781,7 @@ thead th .mini-btn.danger:hover { background: var(--pink); color: #fff; }
   font-weight: 600;
 }
 .brush-swatch { width: 12px; height: 12px; border-radius: 2px; background: var(--c); }
-.brush.erase .brush-swatch { background: transparent; border: 1px dashed var(--faint); }
+.brush.erase .brush-swatch, .brush.usual .brush-swatch { background: transparent; border: 1px dashed var(--faint); }
 .brush.active { border-color: var(--c, var(--text)); box-shadow: inset 0 0 0 1px var(--c, var(--text)); background: color-mix(in srgb, var(--c, var(--text)) 14%, transparent); }
 
 .hours {
@@ -1036,6 +1036,15 @@ thead th .mini-btn.danger:hover { background: var(--pink); color: #fff; }
   pointer-events: none;
 }
 
+/* Trips: a dashed line down the hours spent in another time zone */
+.trip-line {
+  position: absolute;
+  top: 0; bottom: 0; left: 0;
+  border-left: 4px dotted var(--pink);
+  pointer-events: none;
+}
+.loc.away { font-weight: 700; }
+
 /* ---------- Week view: 7 days × 24 hours, one stripe per person ---------- */
 
 .wk {
@@ -1236,6 +1245,13 @@ thead th .mini-btn.danger:hover { background: var(--pink); color: #fff; }
 .when-row .text-input { flex: 1 1 0; min-width: 0; font-size: 16px; }
 .when-row .text-input[type="time"] { flex: 0 0 8.5em; }
 .when-row .text-input[hidden] { display: none; }
+
+.zone-row { display: flex; align-items: center; gap: 8px; }
+.zone-row .text-input { flex: 1; min-width: 0; }
+.zone-row .text-btn { flex: none; }
+.zone-row [hidden], .zone-results[hidden], .brush[hidden] { display: none; }
+.zone-results { max-height: 220px; border: 1px solid var(--line); border-radius: var(--r); }
+.evt-row.trip { --c: var(--pink); }
 
 .evt-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .evt-row { display: flex; align-items: center; gap: 4px; }

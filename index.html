@@ -181,6 +181,15 @@
           <span class="field-label">Who</span>
           <select id="evt-who" class="text-input"></select>
         </label>
+        <div class="field" id="evt-zone-field">
+          <label class="field-label" for="evt-zone">Time zone <em>· travelling? type a city</em></label>
+          <div class="zone-row">
+            <input id="evt-zone" class="text-input" type="text" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="evt-zone-results" />
+            <button id="evt-zone-home" class="text-btn" type="button" hidden>Back to home</button>
+          </div>
+          <ul id="evt-zone-results" class="results zone-results" hidden></ul>
+          <span class="field-hint" id="evt-zone-hint" hidden>Their clock and weekly schedule switch to this time zone for these dates.</span>
+        </div>
         <div class="field">
           <span class="field-label">Status</span>
           <div class="brushes" id="evt-brushes" role="radiogroup" aria-label="Status"></div>

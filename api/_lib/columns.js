@@ -40,9 +40,11 @@ export function cleanSchedule(v) {
 // stored inside the column's row (Turso bills per row read, not per byte), and
 // pruned a week after they end every time the column is written, so storage
 // stays bounded without a cron job. Limits here mirror cleanEvents in app.js.
-export const EVENT_LIMITS = { perColumn: 60, maxDays: 31, keepDays: 7, aheadDays: 730, note: 60 };
+export const EVENT_LIMITS = { perColumn: 60, maxDays: 31, keepDays: 7, aheadDays: 730, note: 60, place: 40 };
 const DAY = 86400000;
 
+// An event with a `tz` is a trip: the person is in that zone for its duration.
+// Trips may omit `cat`, meaning the weekly schedule carries on in local time.
 export function cleanEvents(v, now = Date.now(), limit = EVENT_LIMITS.perColumn) {
   if (!Array.isArray(v)) return [];
   const oldest = now - EVENT_LIMITS.keepDays * DAY;
@@ -50,15 +52,23 @@ export function cleanEvents(v, now = Date.now(), limit = EVENT_LIMITS.perColumn)
   const out = [];
   const seen = new Set();
   for (const e of v.slice(0, EVENT_LIMITS.perColumn * 3)) {
-    if (!e || typeof e !== 'object' || !CAT_IDS.includes(e.cat)) continue;
+    if (!e || typeof e !== 'object') continue;
+    const tz = e.tz && isValidTz(e.tz) ? e.tz : null;
+    if (!CAT_IDS.includes(e.cat) && (e.cat || !tz)) continue;
     const { start, end } = e;
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start) continue;
     if (end - start > EVENT_LIMITS.maxDays * DAY || end < oldest || start > latest) continue;
     if (typeof e.id !== 'string' || !/^[A-Za-z0-9_-]{1,16}$/.test(e.id) || seen.has(e.id)) continue;
     seen.add(e.id);
-    const ev = { id: e.id, start, end, cat: e.cat };
+    const ev = { id: e.id, start, end };
+    if (e.cat) ev.cat = e.cat;
     const note = str(e.note, EVENT_LIMITS.note);
     if (note) ev.note = note;
+    if (tz) {
+      ev.tz = tz;
+      const place = str(e.place, EVENT_LIMITS.place);
+      if (place) ev.place = place;
+    }
     out.push(ev);
   }
   return out.sort((a, b) => a.start - b.start).slice(0, limit);

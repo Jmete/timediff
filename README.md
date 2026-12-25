@@ -23,7 +23,15 @@ their own column's schedule up to date for everyone.
   hour, and tapping neighbouring hours extends the same event. For exact times,
   multi-day or all-day events and a note, use *New event with times & note…*,
   or *+ Add event* in the column editor. Times are entered in that person's own
-  time zone. In the day grid, a pink corner marks a one-off.
+  time zone (or the one they're travelling in). In the day grid, a pink corner marks a one-off.
+- **Trips** put someone in a different time zone for a while, e.g. a friend from
+  Hong Kong who is in Vienna Dec 25 – Jan 10. Add an event and pick a city under
+  *Time zone*; its dates are in that city's time. During the trip their clock and
+  weekly schedule follow the new zone (9–5 means 9–5 in Vienna), and everything
+  switches back afterwards. Pick a status instead of *Usual schedule* to mark the
+  whole trip, e.g. Busy. One-offs can still be added on top, in the trip's local
+  time. If the reference person travels, the board's dates and hours stay in
+  their home zone. A dotted pink line in the day grid marks a trip.
 - Events are deleted automatically a week after they end.
 
 ## Shared boards
@@ -97,7 +105,8 @@ a few small SQLite queries.
   not per byte, so events add no row reads to a board refresh or poll. Adding
   or editing one is a normal debounced save. Each column holds at most 60
   events. Each event can last up to 31 days, start up to 2 years ahead, and
-  carry a note of up to 60 characters, so a column's events stay under ~6 KB.
+  carry a note of up to 60 characters, so a column's events stay around 15 KB
+  at the very most (trips also store their zone and city).
   New boards don't copy your local events, which keeps that request small.
 - **Saves merge instead of overwriting.** A save only sends what changed:
   single hours, single work days, and events added, edited or deleted by id.

@@ -11,7 +11,7 @@
   const DAY_MS = 24 * HOUR;
   // One-off events (mirrors EVENT_LIMITS in api/_lib/columns.js). Events are
   // dropped a week after they end, which keeps saved and synced data small.
-  const EVENTS = { perColumn: 60, maxDays: 31, keepDays: 7, aheadDays: 730, note: 60 };
+  const EVENTS = { perColumn: 60, maxDays: 31, keepDays: 7, aheadDays: 730, note: 60, place: 40 };
 
   const CATEGORIES = [
     { id: 'work', label: 'Work' },
@@ -223,6 +223,9 @@
 
   const newId = () => Math.random().toString(36).slice(2, 10);
 
+  // An event with a `tz` is a trip: the person is in that zone (named `place`)
+  // for its duration. Trips may omit `cat`, meaning the weekly schedule carries
+  // on, in the trip's local time.
   // Keeps valid events, sorted by start, dropping any that ended over a week ago.
   function cleanEvents(v, now = Date.now()) {
     if (!Array.isArray(v)) return [];
@@ -231,13 +234,21 @@
     const seen = new Set();
     const out = [];
     for (const e of v) {
-      if (!e || !CAT_IDS.includes(e.cat) || !Number.isSafeInteger(e.start) || !Number.isSafeInteger(e.end)) continue;
+      if (!e || !Number.isSafeInteger(e.start) || !Number.isSafeInteger(e.end)) continue;
+      const tz = typeof e.tz === 'string' && e.tz && isValidTz(e.tz) ? e.tz : null;
+      if (!CAT_IDS.includes(e.cat) && (e.cat || !tz)) continue;
       if (e.end <= e.start || e.end - e.start > EVENTS.maxDays * DAY_MS || e.end < oldest || e.start > latest) continue;
       const id = typeof e.id === 'string' && /^[A-Za-z0-9_-]{1,16}$/.test(e.id) && !seen.has(e.id) ? e.id : newId();
       seen.add(id);
-      const ev = { id, start: e.start, end: e.end, cat: e.cat };
+      const ev = { id, start: e.start, end: e.end };
+      if (e.cat) ev.cat = e.cat;
       const note = typeof e.note === 'string' ? e.note.trim().slice(0, EVENTS.note) : '';
       if (note) ev.note = note;
+      if (tz) {
+        ev.tz = tz;
+        const place = typeof e.place === 'string' ? e.place.trim().slice(0, EVENTS.place) : '';
+        if (place) ev.place = place;
+      }
       out.push(ev);
     }
     return out.sort((a, b) => a.start - b.start).slice(0, EVENTS.perColumn);
@@ -321,6 +332,35 @@
   const ownerText = (c) => (c.ownerId && memberName(c.ownerId) ? '@' + memberName(c.ownerId) + ' and the admin' : 'the admin');
 
   const displayName = (c) => c.label || c.city;
+
+  // ---------- Trips (events with their own time zone) ----------
+
+  const placeName = (e) => e.place || e.tz.split('/').pop().replace(/_/g, ' ');
+
+  // The trip column `c` is on at an instant. If trips overlap, the one that
+  // started last wins, so a side trip can sit inside a longer one.
+  function tripAt(c, ms, skipId) {
+    let trip = null;
+    for (const e of c.events) {
+      if (e.start > ms) break; // sorted by start
+      if (e.tz && ms < e.end && e.id !== skipId) trip = e;
+    }
+    return trip;
+  }
+
+  // Zone the person is in at an instant: the trip's, else their home zone.
+  function zoneAt(c, ms, skipId) {
+    const trip = tripAt(c, ms, skipId);
+    return trip ? trip.tz : c.tz;
+  }
+
+  // Zone the person is in when their own clock reads `wall`. Around a trip's
+  // start or end two zones can fit (clocks went back); `prefer` breaks the tie.
+  function zoneForWall(c, wall, prefer, skipId) {
+    if (isNaN(wall)) return c.tz;
+    const zones = [prefer, ...c.events.filter((e) => e.tz && e.id !== skipId).map((e) => e.tz), c.tz];
+    return zones.find((z) => z && zoneAt(c, localToUtc(z, wall), skipId) === z) || c.tz;
+  }
   const headerColorFor = (c, i) => c.headerColor || (i === 0 ? DEFAULT_REF_HEADER : null);
 
   function applyColors() {
@@ -388,7 +428,6 @@
       name.dataset.idx = i;
       const cityCountry = !c.country ? c.city : c.country.startsWith(c.city) ? c.country : c.city + ', ' + c.country;
       const loc = el('div', 'loc', c.label ? cityCountry : c.country || c.tz);
-      loc.title = loc.textContent;
 
       const clock = el('div', 'clock');
       const time = el('span', 'clock-time');
@@ -402,7 +441,7 @@
 
       th.append(top, name, loc, clock, meta);
       headRow.append(th);
-      clockEls.push({ c, tz: c.tz, time, sfx, date, off, status });
+      clockEls.push({ c, home: loc.textContent, loc, time, sfx, date, off, status });
     });
 
     const addTh = el('th', 'add-col');
@@ -422,8 +461,17 @@
   }
 
   function updateClocks(now) {
+    const viewStart = localToUtc(refTz(), viewDay(now));
     for (const e of clockEls) {
-      const p = zonedParts(now, e.tz);
+      const tz = zoneAt(e.c, now.getTime());
+      // Away on the day in view: say where and when instead of the home city.
+      const trip = (nav.day === null && tripAt(e.c, now.getTime()))
+        || e.c.events.find((x) => x.tz && x.start < viewStart + DAY_MS && x.end > viewStart);
+      const where = trip ? '✈ ' + placeName(trip) + ' · to ' + tripDates(trip).split(' – ').pop() : e.home;
+      if (e.loc.textContent !== where) e.loc.textContent = where;
+      e.loc.title = trip ? '✈ ' + placeName(trip) + ' · ' + tripDates(trip) + '\nHome: ' + e.home : where;
+      e.loc.classList.toggle('away', !!trip);
+      const p = zonedParts(now, tz);
       const t = to12h(p.hour, p.minute);
       e.time.textContent = t.text;
       e.sfx.textContent = t.suffix;
@@ -434,12 +482,12 @@
         e.status.replaceChildren();
         if (cat) e.status.append(el('i', 'status-swatch'), catLabel(cat));
       }
-      e.date.textContent = now.toLocaleDateString('en-US', { timeZone: e.tz, weekday: 'short', month: 'short', day: 'numeric' });
-      const offText = formatOffset(offsetMinutes(e.tz, now.getTime()));
+      e.date.textContent = now.toLocaleDateString('en-US', { timeZone: tz, weekday: 'short', month: 'short', day: 'numeric' });
+      const offText = formatOffset(offsetMinutes(tz, now.getTime()));
       if (e.off.dataset.v !== offText) {
         e.off.dataset.v = offText;
         e.off.replaceChildren(offText);
-        if (isDst(e.tz, now)) {
+        if (isDst(tz, now)) {
           const d = el('span', 'dst', 'DST');
           d.title = 'Daylight saving time is in effect';
           e.off.append(' ', d);
@@ -473,56 +521,66 @@
     return c.workDays.includes(day) ? cat : null;
   }
 
-  // The one-off event overlapping [t0, t1) the most, as { e, ov } (overlap in ms).
+  // Status before one-offs: a trip's own status if it has one, otherwise the
+  // weekly schedule (which follows the person's local time wherever they are).
+  const baseStatus = (c, trip, p) => (trip && trip.cat) || templateStatus(c, p);
+
+  // The one-off event overlapping [t0, t1) the most, as { e, ov } (overlap in
+  // ms). Trips are not included: they sit underneath one-offs.
   function bestEvent(c, t0, t1) {
     let best = null;
     for (const e of c.events) {
       if (e.start >= t1) break; // sorted by start
+      if (e.tz) continue;
       const ov = Math.min(e.end, t1) - Math.max(e.start, t0);
       if (ov > 0 && (!best || ov > best.ov)) best = { e, ov };
     }
     return best;
   }
 
-  // Status at an instant: a one-off event wins over the weekly schedule.
+  // Status at an instant: a one-off wins over a trip, then the weekly schedule.
   function statusNow(c, ms, p) {
-    const hit = c.events.find((e) => e.start <= ms && ms < e.end);
-    return hit ? hit.cat : templateStatus(c, p);
+    const hit = c.events.find((e) => !e.tz && e.start <= ms && ms < e.end);
+    return hit ? hit.cat : baseStatus(c, tripAt(c, ms), p);
   }
 
   // Status over the hour starting at t0 (week/month views): an event counts
   // when it covers at least half of the hour.
   function slotStatus(c, t0) {
-    const p = fastParts(t0, c.tz);
+    const trip = tripAt(c, t0);
+    const p = fastParts(t0, trip ? trip.tz : c.tz);
     const b = bestEvent(c, t0, t0 + HOUR);
-    const ev = b && b.ov * 2 >= HOUR ? b.e : null;
-    return { cat: ev ? ev.cat : templateStatus(c, p), ev, p };
+    const ev = b && b.ov * 2 >= HOUR ? b.e : trip && trip.cat ? trip : null;
+    return { cat: ev ? ev.cat : templateStatus(c, p), ev, trip, p };
   }
 
   // "Available" for overlap finding: explicitly marked Free (by the weekly
   // schedule or a one-off). Work, busy, sleep and unscheduled hours don't count.
   // The whole hour [t0, t0 + 1h) must be free: any overlapping non-free
   // event rules it out, and every stretch not covered by a Free event must be
-  // Free in the weekly schedule. A ref hour can span two local hours
-  // (half-hour zones), so the schedule is checked per segment.
+  // Free in the weekly schedule (or the trip they're on). A ref hour can span
+  // two local hours (half-hour zones), so status is checked per segment.
   function isAvailable(c, t0) {
     const t1 = t0 + HOUR;
     const cuts = [t0, t1];
+    const zones = new Set([c.tz]);
     for (const e of c.events) {
       if (e.start >= t1) break; // sorted by start
       if (e.end <= t0) continue;
-      if (e.cat !== 'free') return false;
+      if (e.tz) zones.add(e.tz);
+      else if (e.cat !== 'free') return false;
       if (e.start > t0) cuts.push(e.start);
       if (e.end < t1) cuts.push(e.end);
     }
-    const m = fastParts(t0, c.tz).minute;
-    if (m) cuts.push(t0 + (60 - m) * 60000); // local hour boundary inside the slot
+    for (const tz of zones) {
+      const m = fastParts(t0, tz).minute;
+      if (m) cuts.push(t0 + (60 - m) * 60000); // local hour boundary inside the slot
+    }
     cuts.sort((a, b) => a - b);
     for (let i = 0; i < cuts.length - 1; i++) {
       const a = cuts[i];
       if (a === cuts[i + 1]) continue;
-      if (c.events.some((e) => e.start <= a && a < e.end)) continue; // Free one-off
-      if (templateStatus(c, fastParts(a, c.tz)) !== 'free') return false;
+      if (statusNow(c, a, fastParts(a, zoneAt(c, a))) !== 'free') return false;
     }
     return true;
   }
@@ -543,7 +601,8 @@
       if (r === currentIdx) tr.classList.add('current');
 
       cities.forEach((c, i) => {
-        const p = zonedParts(instant, c.tz);
+        const trip = tripAt(c, t0);
+        const p = zonedParts(instant, trip ? trip.tz : c.tz);
         const td = el('td');
         td.dataset.col = i;
         td.dataset.hour = p.hour;
@@ -553,7 +612,7 @@
         // is drawn as a band over the part of the hour it covers.
         const hit = bestEvent(c, t0, t0 + HOUR);
         const full = !!hit && hit.ov >= HOUR;
-        const cat = full ? hit.e.cat : templateStatus(c, p);
+        const cat = full ? hit.e.cat : baseStatus(c, trip, p);
         if (cat) td.classList.add('cat', 'cat-' + cat);
         if (hit) {
           td.classList.add('evt');
@@ -570,19 +629,27 @@
         const t = to12h(p.hour, p.minute);
         td.dataset.label = t.text + ' ' + t.suffix;
         td.title = displayName(c) + ' · ' + td.dataset.label + (cat ? ' · ' + catLabel(cat) : '')
-          + (hit ? '\nOne-off: ' + catLabel(hit.e.cat) + (hit.e.note ? ' — ' + hit.e.note : '') + ' · ' + eventWhen(hit.e, c.tz) : '')
+          + (hit ? '\nOne-off: ' + catLabel(hit.e.cat) + (hit.e.note ? ' — ' + hit.e.note : '') + ' · ' + eventWhen(hit.e, c) : '')
+          + (trip ? '\n✈ ' + placeName(trip) + (trip.note ? ' — ' + trip.note : '') + ' · ' + eventWhen(trip, c) : '')
           + (editable ? '\nClick to set status' : '');
         td.append(el('span', 'time', t.text), el('span', 'suffix', t.suffix));
 
         const dayDiff = Math.round((Date.UTC(p.year, p.month - 1, p.day) - refDay) / DAY_MS);
         if (dayDiff !== 0) {
           const chip = el('span', 'chip ' + (dayDiff > 0 ? 'ahead' : 'behind'), p.weekday);
-          chip.title = (dayDiff > 0 ? 'Next day' : 'Previous day') + ' relative to ' + displayName(cities[0]);
+          chip.title = (dayDiff > 0 ? 'Next day' : 'Previous day') + ' relative to ' + displayName(cities[0]) + (cities[0].events.some((e) => e.tz) ? '’s home date' : '');
           td.append(chip);
         }
         if (r === currentIdx && i === 0) td.append(el('span', 'now-pill', 'Now'));
         // Name the event where it starts (or at the top of the day).
-        if (hit && hit.e.note && (hit.e.start >= t0 || r === 0)) td.append(el('span', 'evt-note', hit.e.note));
+        const notes = [];
+        if (hit && hit.e.note && (hit.e.start >= t0 || r === 0)) notes.push(hit.e.note);
+        // Likewise where they are, whenever that changes.
+        const before = tripAt(c, t0 - HOUR);
+        if (trip && (r === 0 || trip !== before)) notes.push('✈ ' + placeName(trip) + (trip.note ? ' · ' + trip.note : ''));
+        else if (!trip && before) notes.push('✈ Back in ' + c.city);
+        if (notes.length) td.append(el('span', 'evt-note', notes.join(' · ')));
+        if (trip) td.append(el('i', 'trip-line'));
         if (hit) td.append(el('i', 'evt-mark'));
         tr.append(td);
       });
@@ -637,7 +704,7 @@
 
     const headTr = el('tr');
     const corner = el('th', 'wk-corner', formatOffset(offsetMinutes(tz, localToUtc(tz, first))));
-    corner.title = 'Hours in ' + displayName(cities[0]) + ' time';
+    corner.title = 'Hours in ' + displayName(cities[0]) + '’s home time zone';
     headTr.append(corner);
     for (let d = 0; d < 7; d++) {
       const day = first + d * DAY_MS;
@@ -755,13 +822,13 @@
       const editable = canEdit(c);
       const b = button('menu-item person' + (editable ? '' : ' ro'), null, {
         role: 'menuitem',
-        title: editable ? (s.ev ? 'Edit this one-off event' : 'Add a one-off event for ' + displayName(c)) : 'Managed by ' + ownerText(c),
+        title: editable ? (s.ev ? 'Edit this ' + (s.ev.tz ? 'trip' : 'one-off event') : 'Add a one-off event for ' + displayName(c)) : 'Managed by ' + ownerText(c),
       });
       if (s.cat) b.style.setProperty('--c', 'var(--cat-' + s.cat + ')');
       const lt = to12h(s.p.hour, s.p.minute);
       const main = el('span', 'person-main');
       main.append(el('span', 'person-name', displayName(c)),
-        el('span', 'person-sub', (s.cat ? catLabel(s.cat) : 'Unscheduled') + (s.ev ? ' · one-off' + (s.ev.note ? ': ' + s.ev.note : '') : '')));
+        el('span', 'person-sub', (s.trip ? '✈ ' + placeName(s.trip) + ' · ' : '') + (s.cat ? catLabel(s.cat) : 'Unscheduled') + (s.ev && s.ev !== s.trip ? ' · one-off' + (s.ev.note ? ': ' + s.ev.note : '') : '')));
       b.append(el('i', 'menu-swatch' + (s.cat ? '' : ' none')), main, el('span', 'person-time', lt.text + ' ' + lt.suffix));
       if (editable) {
         b.addEventListener('click', () => {
@@ -860,7 +927,7 @@
     const isNow = sameRange(day, today);
     navLabel.classList.toggle('away', !isNow);
     $('#nav-today').disabled = isNow;
-    navLabel.title = 'Dates and hours in ' + displayName(cities[0]) + '’s time (the reference column)';
+    navLabel.title = 'Dates and hours in ' + displayName(cities[0]) + '’s home time zone (the reference column)';
   }
 
   document.querySelectorAll('#range-seg [data-range]').forEach((b) => b.addEventListener('click', () => setRange(b.dataset.range)));
@@ -1162,7 +1229,9 @@
         col.workDays = DAY_ORDER.filter((d) => c.workDays.includes(d)).map((d) => DAY_KEYS[d]);
         if (c.events.length) {
           col.events = c.events.map((e) => ({
-            start: new Date(e.start).toISOString(), end: new Date(e.end).toISOString(), status: e.cat, ...(e.note ? { note: e.note } : {}),
+            start: new Date(e.start).toISOString(), end: new Date(e.end).toISOString(),
+            ...(e.cat ? { status: e.cat } : {}), ...(e.note ? { note: e.note } : {}),
+            ...(e.tz ? { timeZone: e.tz } : {}), ...(e.place ? { place: e.place } : {}),
           }));
         }
         return col;
@@ -1205,7 +1274,7 @@
         ? col.workDays.map((d) => DAY_KEYS.findIndex((k) => k.toLowerCase() === String(d).slice(0, 3).toLowerCase()))
         : undefined,
       events: Array.isArray(col.events)
-        ? col.events.map((e) => e && { start: Date.parse(e.start), end: Date.parse(e.end), cat: e.status || e.cat, note: e.note })
+        ? col.events.map((e) => e && { start: Date.parse(e.start), end: Date.parse(e.end), cat: e.status || e.cat, note: e.note, tz: e.timeZone || e.tz, place: e.place })
         : undefined,
     })).filter(Boolean);
     const skipped = data.columns.length - list.length;
@@ -1290,11 +1359,12 @@
   }
 
   // Give column `c` status `cat` over [a, b) as a one-off, trimming or splitting
-  // any events already there. `cat` null just clears one-offs from that span.
+  // any one-offs already there. `cat` null just clears one-offs from that span.
+  // Trips are left alone; one-offs sit on top of them.
   function setOneOff(c, a, b, cat) {
     const list = [];
     for (const e of c.events) {
-      if (e.end <= a || e.start >= b) { list.push(e); continue; }
+      if (e.tz || e.end <= a || e.start >= b) { list.push(e); continue; }
       if (e.start < a) list.push({ ...e, end: a });
       if (e.end > b) list.push({ ...e, id: e.start < a ? newId() : e.id, start: b });
     }
@@ -1304,7 +1374,7 @@
       for (let i = list.length - 1; i >= 0; i--) {
         const e = list[i];
         const touches = e.end === ev.start || e.start === ev.end;
-        if (e.cat === cat && !e.note && touches && Math.max(e.end, ev.end) - Math.min(e.start, ev.start) <= EVENTS.maxDays * DAY_MS) {
+        if (!e.tz && e.cat === cat && !e.note && touches && Math.max(e.end, ev.end) - Math.min(e.start, ev.start) <= EVENTS.maxDays * DAY_MS) {
           ev.start = Math.min(e.start, ev.start);
           ev.end = Math.max(e.end, ev.end);
           ev.id = e.id;
@@ -1330,8 +1400,9 @@
     const t0 = +td.dataset.t0, t1 = t0 + HOUR;
     const c = cities[col];
     const hit = bestEvent(c, t0, t1);
+    const trip = tripAt(c, t0);
     const once = menuMode === 'once';
-    const date = new Date(t0).toLocaleDateString('en-US', { timeZone: c.tz, weekday: 'short', month: 'short', day: 'numeric' });
+    const date = new Date(t0).toLocaleDateString('en-US', { timeZone: zoneAt(c, t0), weekday: 'short', month: 'short', day: 'numeric' });
     const current = once ? (hit && hit.ov >= HOUR ? hit.e.cat : undefined) : c.schedule[hour];
 
     const head = el('div', 'menu-head');
@@ -1381,7 +1452,13 @@
     });
     const edit = button('menu-item link', 'Edit full schedule…');
     edit.addEventListener('click', () => { closeCellMenu(); openColDialog(col); });
-    cellMenu.append(el('div', 'menu-sep'), details, edit);
+    cellMenu.append(el('div', 'menu-sep'), details);
+    if (trip) {
+      const t = button('menu-item link', '✈ Edit trip to ' + placeName(trip) + '…');
+      t.addEventListener('click', () => { closeCellMenu(); openEventDialog({ colId: c.id, event: trip }); });
+      cellMenu.append(t);
+    }
+    cellMenu.append(edit);
 
     menuTd = td;
     td.classList.add('menu-open');
@@ -1653,8 +1730,9 @@
   }
 
   // ---------- One-off events ----------
-  // Times are entered in the column's own zone (the person's local time) and
-  // stored as UTC instants, so they land on the right hour for everyone.
+  // Times are entered in the person's local time (their home zone, or wherever
+  // a trip puts them) and stored as UTC instants, so they land on the right hour
+  // for everyone. A trip's own times are in the trip's zone.
 
   const pad2 = (n) => String(n).padStart(2, '0');
   const isMidnight = (ms, tz) => { const p = zonedParts(new Date(ms), tz); return p.hour === 0 && p.minute === 0; };
@@ -1678,7 +1756,8 @@
   }
 
   // e.g. "Sat, Oct 3 · 2 – 5:30 PM", "Oct 3 – Oct 10", "Sat, Oct 3 · all day".
-  function eventWhen(e, tz) {
+  function eventWhen(e, c) {
+    const tz = e.tz || zoneAt(c, e.start);
     const D = { weekday: 'short', month: 'short', day: 'numeric' };
     const day = (ms, o = D) => new Date(ms).toLocaleDateString('en-US', { timeZone: tz, ...o });
     const time = (ms) => { const p = zonedParts(new Date(ms), tz); const t = to12h(p.hour, p.minute); return (p.minute ? t.text : t.hh) + ' ' + t.suffix; };
@@ -1688,6 +1767,13 @@
     }
     if (day(e.start) === day(e.end - 1)) return day(e.start) + ' · ' + time(e.start) + ' – ' + time(e.end);
     return day(e.start) + ', ' + time(e.start) + ' – ' + day(e.end) + ', ' + time(e.end);
+  }
+
+  // e.g. "Dec 25 – Jan 10", in the trip's zone.
+  function tripDates(e) {
+    const day = (ms) => new Date(ms).toLocaleDateString('en-US', { timeZone: e.tz, month: 'short', day: 'numeric' });
+    const a = day(e.start), b = day(e.end - 1);
+    return a === b ? a : a + ' – ' + b;
   }
 
   const evtDialog = $('#evt-dialog');
@@ -1701,16 +1787,22 @@
   const evtError = $('#evt-error');
   const evtBrushes = $('#evt-brushes');
   let evtEdit = null; // { colId, id } of the event being edited; id is null when new
-  let evtCat = 'busy';
+  let evtCat = 'busy'; // '' keeps the weekly schedule (trips only)
+  let evtPlace = null; // { tz, place } when the event is a trip
+  let evtZone = null; // zone the inputs were last read in (see zoneForWall)
+  let evtCatPicked = false, evtTimesPicked = false; // set by hand, so don't change them
+  const evtZoneInput = $('#evt-zone');
+  const evtZoneResults = $('#evt-zone-results');
 
   const allColumns = () => [...cities, ...sync.hiddenCols];
   const evtColumn = () => allColumns().find((c) => c.id === evtWho.value);
 
-  for (const cat of CATEGORIES) {
-    const b = button('brush', null, { role: 'radio', 'data-cat': cat.id });
-    b.style.setProperty('--c', 'var(--cat-' + cat.id + ')');
+  for (const cat of [{ id: '', label: 'Usual schedule' }, ...CATEGORIES]) {
+    const b = button('brush' + (cat.id ? '' : ' usual'), null, { role: 'radio', 'data-cat': cat.id });
+    if (cat.id) b.style.setProperty('--c', 'var(--cat-' + cat.id + ')');
+    else b.title = 'Keep their weekly hours, in the trip’s local time';
     b.append(el('i', 'brush-swatch'), el('span', null, cat.label));
-    b.addEventListener('click', () => setEvtCat(cat.id));
+    b.addEventListener('click', () => { evtCatPicked = true; setEvtCat(cat.id); });
     evtBrushes.append(b);
   }
   function setEvtCat(id) {
@@ -1722,14 +1814,82 @@
     });
   }
 
+  // Zone the date and time inputs are in: the trip's, or wherever the person is then.
+  function inputZone() {
+    if (evtPlace) return evtPlace.tz;
+    const time = /^(\d{2}):(\d{2})/.exec(evtAllDay.checked ? '00:00' : evtStartTime.value);
+    const wall = time ? inputDay(evtStartDate.value) + (+time[1]) * HOUR + (+time[2]) * 60000 : NaN;
+    evtZone = zoneForWall(evtColumn(), wall, evtZone, evtEdit.id);
+    return evtZone;
+  }
+
+  const evtKicker = () => {
+    $('#evt-kicker').textContent = (evtPlace ? 'TRIP' : 'ONE-OFF') + ' // ' + displayName(evtColumn()).toUpperCase();
+  };
+
+  function setEvtPlace(place) {
+    evtPlace = place;
+    if (place) {
+      // Trips are usually whole days on the person's usual routine.
+      if (!evtCatPicked) setEvtCat('');
+      if (!evtTimesPicked && !evtAllDay.checked) { evtAllDay.checked = true; allDayChanged(); }
+    } else if (!evtCat) setEvtCat('busy');
+    closeZoneResults();
+    syncEvtFields();
+  }
+
+  function closeZoneResults() {
+    evtZoneResults.hidden = true;
+    evtZoneInput.setAttribute('aria-expanded', 'false');
+    evtZoneInput.value = evtPlace ? placeName(evtPlace) : '';
+  }
+
+  evtZoneInput.addEventListener('input', () => {
+    const q = evtZoneInput.value.trim();
+    evtZoneResults.hidden = !q;
+    evtZoneInput.setAttribute('aria-expanded', !!q);
+    if (q) fillResults(evtZoneResults, q, 20, (c) => setEvtPlace({ tz: c.tz, place: c.city }));
+  });
+  evtZoneInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !evtZoneResults.hidden) { e.preventDefault(); closeZoneResults(); }
+    if (e.key !== 'Enter') return;
+    e.preventDefault(); // don't submit the form
+    const first = !evtZoneResults.hidden && evtZoneResults.querySelector('.result');
+    if (first) first.click();
+    else if (!evtZoneInput.value.trim()) setEvtPlace(null);
+  });
+  evtZoneInput.addEventListener('focus', () => evtZoneInput.select());
+  const zoneInputPending = () => evtZoneInput.value.trim() !== (evtPlace ? placeName(evtPlace) : '');
+  // Leaving the field: emptied means home, and a full city name counts as picking
+  // it. Anything else stays with its matches open, and saving asks for a pick.
+  $('#evt-zone-field').addEventListener('focusout', (e) => {
+    if (e.currentTarget.contains(e.relatedTarget)) return;
+    if (!zoneInputPending()) { closeZoneResults(); return; }
+    const q = norm(evtZoneInput.value.trim());
+    if (!q) { setEvtPlace(null); return; }
+    const c = catalog && catalog.find((x) => norm(x.city) === q);
+    if (c) setEvtPlace({ tz: c.tz, place: c.city });
+  });
+  // Keep focus in the input while a result is clicked (Safari doesn't focus buttons).
+  evtZoneResults.addEventListener('mousedown', (e) => { if (e.target.closest('.result')) e.preventDefault(); });
+  $('#evt-zone-home').addEventListener('click', () => setEvtPlace(null));
+
   function syncEvtFields() {
     const c = evtColumn();
     if (!c) return;
+    const tz = inputZone();
+    const at = fromInputs(evtStartDate.value, evtAllDay.checked ? '00:00' : evtStartTime.value, tz);
+    evtKicker();
+    evtZoneInput.placeholder = c.city + ' (home)';
+    $('#evt-zone-home').hidden = !evtPlace;
+    $('#evt-zone-hint').hidden = !evtPlace;
+    evtBrushes.querySelector('.usual').hidden = !evtPlace;
     const allDay = evtAllDay.checked;
     evtStartTime.hidden = evtEndTime.hidden = allDay;
     $('#evt-end-label').textContent = allDay ? 'Last day' : 'Ends';
-    $('#evt-tz').textContent = (allDay ? 'Whole days' : 'Times') + ' in ' + displayName(c) + '’s time zone · '
-      + c.tz.replace(/_/g, ' ') + ' (' + formatOffset(offsetMinutes(c.tz, Date.now())) + ')';
+    $('#evt-tz').textContent = (allDay ? 'Whole days' : 'Times') + ' in '
+      + (evtPlace ? placeName(evtPlace) + ' time' : tz === c.tz ? displayName(c) + '’s time zone' : 'the trip’s local time') + ' · '
+      + tz.replace(/_/g, ' ') + ' (' + formatOffset(offsetMinutes(tz, isNaN(at) ? Date.now() : at)) + ')';
   }
 
   // `event` to edit an existing one; otherwise `start` / `end` prefill a new one.
@@ -1743,47 +1903,53 @@
     evtEdit = { colId: c.id, id: event ? event.id : null };
     const s = event ? event.start : start;
     const e = event ? event.end : end;
-    const allDay = !!event && isAllDay(event, c.tz);
+    evtPlace = event && event.tz ? { tz: event.tz, place: event.place } : null;
+    evtZone = zoneAt(c, s, evtEdit.id);
+    evtCatPicked = evtTimesPicked = !!event;
+    const tz = evtPlace ? evtPlace.tz : evtZone;
+    const allDay = !!event && isAllDay(event, tz);
     evtAllDay.checked = allDay;
-    const a = toInputs(s, c.tz);
-    const b = toInputs(allDay ? e - 60000 : e, c.tz);
+    const a = toInputs(s, tz);
+    const b = toInputs(allDay ? e - 60000 : e, tz);
     evtStartDate.value = a.date;
     evtStartTime.value = a.time;
     evtEndDate.value = b.date;
     evtEndTime.value = b.time;
     evtNote.value = (event && event.note) || '';
-    setEvtCat(event ? event.cat : 'busy');
+    setEvtCat(event ? event.cat || '' : 'busy');
     $('#evt-title').textContent = event ? 'Edit event' : 'New event';
-    $('#evt-kicker').textContent = 'ONE-OFF // ' + displayName(c).toUpperCase();
+    closeZoneResults();
     $('#evt-delete').hidden = !event;
     evtError.hidden = true;
     syncEvtFields();
     evtDialog.showModal();
   }
 
-  evtAllDay.addEventListener('change', () => {
+  function allDayChanged() {
     // An end at midnight means the day before was the last full day.
     if (evtAllDay.checked && evtEndTime.value === '00:00' && evtEndDate.value > evtStartDate.value) {
       evtEndDate.value = new Date(inputDay(evtEndDate.value) - DAY_MS).toISOString().slice(0, 10);
     }
-    syncEvtFields();
-  });
-  evtWho.addEventListener('change', () => {
-    $('#evt-kicker').textContent = 'ONE-OFF // ' + displayName(evtColumn()).toUpperCase();
-    syncEvtFields();
-  });
+  }
+  evtAllDay.addEventListener('change', () => { evtTimesPicked = true; allDayChanged(); syncEvtFields(); });
+  evtWho.addEventListener('change', syncEvtFields);
   // Keep the end after the start while editing the start.
   function nudgeEnd() {
     if (evtEndDate.value < evtStartDate.value) evtEndDate.value = evtStartDate.value;
     if (!evtAllDay.checked && evtEndDate.value === evtStartDate.value && evtEndTime.value <= evtStartTime.value) {
-      const c = evtColumn();
-      const b = toInputs(fromInputs(evtStartDate.value, evtStartTime.value, c.tz) + HOUR, c.tz);
-      evtEndDate.value = b.date;
-      evtEndTime.value = b.time;
+      const tz = inputZone();
+      const start = fromInputs(evtStartDate.value, evtStartTime.value, tz);
+      if (!isNaN(start)) {
+        const b = toInputs(start + HOUR, tz);
+        evtEndDate.value = b.date;
+        evtEndTime.value = b.time;
+      }
     }
+    syncEvtFields();
   }
   evtStartDate.addEventListener('change', nudgeEnd);
   evtStartTime.addEventListener('change', nudgeEnd);
+  for (const i of [evtStartTime, evtEndTime]) i.addEventListener('change', () => { evtTimesPicked = true; });
 
   function evtFail(msg) {
     evtError.textContent = msg;
@@ -1793,6 +1959,7 @@
   function afterEventChange() {
     saveCities();
     renderView();
+    updateClocks(new Date());
     if (colDialog.open) paintEventList();
   }
 
@@ -1800,7 +1967,8 @@
     e.preventDefault();
     const c = evtColumn();
     if (!c || !canEdit(c)) return;
-    const tz = c.tz;
+    if (zoneInputPending()) return evtFail('Pick a city from the time zone list, or clear it.');
+    const tz = inputZone();
     let start, end;
     if (evtAllDay.checked) {
       start = localToUtc(tz, inputDay(evtStartDate.value));
@@ -1819,16 +1987,18 @@
     const id = evtEdit.id || newId();
     const others = c.events.filter((x) => x.id !== id);
     if (others.length >= EVENTS.perColumn) return evtFail(displayName(c) + ' already has ' + EVENTS.perColumn + ' one-off events — delete a few first.');
-    const ev = { id, start, end, cat: evtCat };
+    const ev = { id, start, end };
+    if (evtCat) ev.cat = evtCat;
     const note = evtNote.value.trim().slice(0, EVENTS.note);
     if (note) ev.note = note;
+    if (evtPlace) Object.assign(ev, { tz, place: placeName(evtPlace).slice(0, EVENTS.place) });
     // Moved to another person: take it off the original column.
     const prev = allColumns().find((x) => x.id === evtEdit.colId);
     if (prev && prev !== c) prev.events = prev.events.filter((x) => x.id !== id);
     c.events = [...others, ev].sort((x, y) => x.start - y.start);
     evtDialog.close();
     afterEventChange();
-    toast((evtEdit.id ? 'Updated ' : 'Added ') + catLabel(ev.cat).toLowerCase() + ' for ' + displayName(c) + ' · ' + eventWhen(ev, tz));
+    toast((evtEdit.id ? 'Updated ' : 'Added ') + (ev.tz ? 'trip to ' + placeName(ev) : catLabel(ev.cat).toLowerCase()) + ' for ' + displayName(c) + ' · ' + eventWhen(ev, c));
   });
 
   $('#evt-delete').addEventListener('click', () => {
@@ -1855,10 +2025,11 @@
         : 'Nothing coming up.'));
     }
     for (const e of upcoming) {
-      const li = el('li', 'evt-row cat-' + e.cat);
+      const li = el('li', 'evt-row' + (e.cat ? ' cat-' + e.cat : ' trip'));
       const body = editable ? button('evt-open', null, { title: 'Edit event' }) : el('div', 'evt-open');
       const main = el('span', 'evt-main');
-      main.append(el('span', 'evt-when', eventWhen(e, c.tz)), el('span', 'evt-what', catLabel(e.cat) + (e.note ? ' · ' + e.note : '')));
+      main.append(el('span', 'evt-when', eventWhen(e, c)),
+        el('span', 'evt-what', [e.tz && '✈ ' + placeName(e), e.cat ? catLabel(e.cat) : 'Usual schedule', e.note].filter(Boolean).join(' · ')));
       body.append(el('i', 'menu-swatch'), main);
       if (e.start <= now) body.append(el('span', 'evt-live', 'NOW'));
       li.append(body);
@@ -1959,9 +2130,10 @@
 
   const norm = (s) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 
-  function renderResults() {
+  // Fill `list` with the cities matching `query`; `onPick(city)` runs on click.
+  function fillResults(list, query, max, onPick) {
     catalog = catalog || buildCatalog();
-    const q = norm(search.value.trim());
+    const q = norm(query.trim());
     const now = Date.now();
     const matches = catalog
       .map((c) => {
@@ -1977,11 +2149,11 @@
       })
       .filter(Boolean)
       .sort((a, b) => b.score - a.score || a.c.city.localeCompare(b.c.city))
-      .slice(0, 60);
+      .slice(0, max);
 
-    results.replaceChildren();
+    list.replaceChildren();
     if (!matches.length) {
-      results.append(el('li', 'empty', 'No matching cities'));
+      list.append(el('li', 'empty', 'No matching cities'));
       return;
     }
     for (const { c } of matches) {
@@ -1993,12 +2165,13 @@
       const side = el('span', 'r-side');
       side.append(el('span', 'r-time', t.text + ' ' + t.suffix), el('span', 'r-off', formatOffset(offsetMinutes(c.tz, now))));
       btn.append(main, side);
-      btn.addEventListener('click', () => addCity(c));
+      btn.addEventListener('click', () => onPick(c));
       const li = el('li');
       li.append(btn);
-      results.append(li);
+      list.append(li);
     }
   }
+  const renderResults = () => fillResults(results, search.value, 60, addCity);
 
   function addCity(c) {
     cities.push(sanitizeCity({ city: c.city, country: c.country, tz: c.tz }));
